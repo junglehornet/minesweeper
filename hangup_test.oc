@@ -1,0 +1,120 @@
+package main;
+
+import "io";
+import "os/signal";
+import "term/tui";
+import "testing";
+import "time";
+
+func hangupTestFolder() string {
+    base := isWindows() ? environment("TEMP") : "/tmp";
+    if (base == "") base = ".";
+    folder := namedSavePath(normalizePath(base), "minesweeper-hangup-test-"+io.Sprint(time.Monotonic()));
+    createDirectories(folder);
+    return folder;
+}
+
+func TestHangupSaveFallbackSequence(t *testing.T) {
+    folder := hangupTestFolder();
+    first := namedSavePath(folder, defaultSaveName);
+    second := namedSavePath(folder, "backup.save");
+    third := namedSavePath(folder, "backup2.save");
+    fourth := namedSavePath(folder, "backup3.save");
+    defer removeFile(first);
+    defer removeFile(second);
+    defer removeFile(third);
+    defer removeFile(fourth);
+
+    if (hangupSavePath(folder) != first) t.Fatal("First hangup save must use minesweeper.save");
+
+    a := App{game:newGame(0),active:true,width:80,height:24,saveDirectory:folder};
+    a.game.reveal(0);
+    a.game.seconds = 42;
+    _, cmd := a.Update(signalMsg{signal.Hangup});
+    if (cmd != tui.Quit) t.Fatal("SIGHUP must quit the program");
+    if (!a.hangupReceived || !a.hangupSaved || a.savePath != first) t.Fatal("First SIGHUP must save to minesweeper.save");
+    loaded := loadGameFrom(first);
+    if (loaded.hasError()) t.Fatal(loaded.error());
+    loadedGame := loaded.unwrap();
+    if (!sameBoard(&a.game, &loadedGame) || loadedGame.seconds != 42) t.Fatal("Saved hangup game must preserve board and progress");
+
+    if (hangupSavePath(folder) != second) t.Fatal("Second hangup save must fall back to backup.save");
+    b := App{game:newGame(1),active:true,width:80,height:24,saveDirectory:folder,popup:"themes"};
+    b.game.reveal(0);
+    _, cmd = b.Update(signalMsg{signal.Hangup});
+    if (cmd != tui.Quit) t.Fatal("SIGHUP must quit immediately even when a popup is open");
+    if (!b.hangupSaved || b.savePath != second) t.Fatal("Second SIGHUP must save to backup.save");
+
+    if (hangupSavePath(folder) != third) t.Fatal("Third hangup save must fall back to backup2.save");
+    c := App{game:newGame(0),active:true,width:80,height:24,saveDirectory:folder};
+    c.game.reveal(0);
+    _, cmd = c.Update(signalMsg{signal.Hangup});
+    if (cmd != tui.Quit || !c.hangupSaved || c.savePath != third) t.Fatal("Third SIGHUP must save to backup2.save");
+
+    if (hangupSavePath(folder) != fourth) t.Fatal("Fourth hangup save must fall back to backup3.save");
+}
+
+func TestHangupSkipsFinishedAndOtherSignals(t *testing.T) {
+    folder := hangupTestFolder();
+    target := namedSavePath(folder, defaultSaveName);
+    defer removeFile(target);
+
+    idle := App{menu:true,width:80,height:24,saveDirectory:folder};
+    _, cmd := idle.Update(signalMsg{signal.Hangup});
+    if (cmd != tui.Quit || idle.hangupSaved || pathPresent(target)) t.Fatal("SIGHUP with no active game must quit without creating a save");
+
+    finished := App{game:newGame(0),active:true,width:80,height:24,saveDirectory:folder};
+    finished.game.lost = true;
+    _, cmd = finished.Update(signalMsg{signal.Hangup});
+    if (cmd != tui.Quit || finished.hangupSaved || pathPresent(target)) t.Fatal("SIGHUP on a finished game must quit without creating a save");
+
+    terminated := App{game:newGame(0),active:true,width:80,height:24,saveDirectory:folder};
+    terminated.game.reveal(0);
+    _, cmd = terminated.Update(signalMsg{signal.Terminate});
+    if (cmd != tui.Quit || terminated.hangupSaved || pathPresent(target)) t.Fatal("SIGTERM must quit without creating a hangup save");
+}
+
+func TestResumeBackupMenuOption(t *testing.T) {
+    if (backupSaveRank("backup.save") != 1 || backupSaveRank("backup2.save") != 2 || backupSaveRank("backup10.save") != 10) t.Fatal("Valid backup filenames must parse their numeric rank");
+    for (_, bad := range []string{"minesweeper.save", "backup0.save", "backup-2.save", "backup+2.save", "backupX.save", "other.save"}) {
+        if (backupSaveRank(bad) != 0) t.Fatalf("Non-backup filename must be ignored: {}", bad);
+    }
+
+    folder := hangupTestFolder();
+    b1 := namedSavePath(folder, "backup.save");
+    b2 := namedSavePath(folder, "backup2.save");
+    b10 := namedSavePath(folder, "backup10.save");
+    defer removeFile(b1);
+    defer removeFile(b2);
+    defer removeFile(b10);
+
+    a := App{menu:true,width:80,height:24,saveDirectory:folder};
+    if (a.menuCount() != 7 || containsText(a.View(), "Resume backup save")) t.Fatal("Menu must hide Resume backup save when no backup exists");
+
+    g1 := newGame(0); g1.reveal(0); g1.seconds = 11;
+    g2 := newGame(0); g2.reveal(0); g2.seconds = 22;
+    g10 := newGame(1); g10.reveal(0); g10.seconds = 110;
+    if (saveGameTo(&g1, b1).hasError() || saveGameTo(&g2, b2).hasError() || saveGameTo(&g10, b10).hasError()) t.Fatal("Failed to seed backup saves");
+
+    if (a.menuCount() != 8 || !containsText(a.View(), "Resume backup save")) t.Fatal("Menu must show Resume backup save when a backup exists");
+    if (a.backupSavePath() != b10) t.Fatal("Latest backup must compare numerically and prefer backup10.save over backup2.save");
+
+    a.Update(tui.KeyMsg{Key:"up"});
+    if (a.choice != 7) t.Fatal("Up from first menu item must wrap to Resume backup save");
+    a.Update(tui.KeyMsg{Key:"enter"});
+    if (a.menu || !a.active || a.game.seconds != 110 || !sameBoard(&a.game, &g10)) t.Fatal("Resume backup save must load the backup game");
+    if (pathPresent(b10)) t.Fatal("Resuming a backup save must delete the backup file");
+    if (a.savePath != "" || a.currentPath() != namedSavePath(folder, defaultSaveName)) t.Fatal("Resuming a backup save must reset the save path to minesweeper.save");
+
+    // Next backup (backup2.save) can be resumed by clicking the 8th menu row (y == 20).
+    a.menu = true; a.active = false;
+    a.Update(tui.MouseMsg{X:10,Y:20,Button:"left",Action:"press"});
+    if (a.menu || !a.active || a.game.seconds != 22 || pathPresent(b2)) t.Fatal("Clicking Resume backup save must resume and delete backup2.save");
+
+    // Corrupt backup must not be deleted on failed resume.
+    removeFile(b1);
+    if (writeText(b1, "corrupt").hasError()) t.Fatal("Failed to write corrupt backup");
+    a.menu = true; a.active = false; a.choice = 7;
+    a.select();
+    if (!a.menu || !pathPresent(b1)) t.Fatal("Failed backup resume must keep the menu open and preserve the file");
+}

@@ -12,6 +12,8 @@ func (a *App) popupTick() tui.Cmd { return tui.Tick(16*time.Millisecond,popupFra
 // popup keeps the same lifetime and never starts another zoom.
 func (a *App) Update(message tui.Msg) (tui.Model, tui.Cmd) {
     switch (event := message.(type)) {
+        case signalMsg:
+            return a.handleSignal(event.number);
         case popupFrameMsg:
             if (!a.popupAnimating || event.revision != a.popupRevision) return a,tui.NoCmd;
             a.popupProgress += a.popupClosing ? -1 : 1;

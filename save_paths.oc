@@ -1,5 +1,6 @@
 package main;
 
+import "io";
 import "os";
 
 defaultSaveName := "minesweeper.save";
@@ -60,6 +61,58 @@ func (a *App) saveName(path string) string {
         if (a.filenamePath(name) == path) return name;
     }
     return path;
+}
+
+func hangupSavePath(folder string) string {
+    candidate := folder == "" ? defaultSaveName : namedSavePath(folder, defaultSaveName);
+    if (!pathPresent(candidate)) return candidate;
+    candidate = folder == "" ? "backup.save" : namedSavePath(folder, "backup.save");
+    if (!pathPresent(candidate)) return candidate;
+    for (n := 2; ; n++) {
+        name := "backup"+io.Sprint(n)+".save";
+        candidate = folder == "" ? name : namedSavePath(folder, name);
+        if (!pathPresent(candidate)) return candidate;
+    }
+    return "";
+}
+
+func backupSaveRank(name string) int {
+    if (name == "backup.save") return 1;
+    if (len(name) <= 11 || name[:6] != "backup" || name[len(name)-5:] != ".save") return 0;
+    digits := name[6:len(name)-5];
+    for (i := 0; i < len(digits); i++) if (digits[i] < '0' || digits[i] > '9') return 0;
+    parsed := io.ParseInt(digits);
+    if (parsed.hasError() || parsed.unwrap() < 1) return 0;
+    return parsed.unwrap();
+}
+
+func latestBackupSave(folder string) string {
+    if (folder == "" || !pathPresent(folder)) return "";
+    found := directoryFilesAt(folder);
+    if (found.hasError()) return "";
+    bestName := "";
+    bestRank := 0;
+    for (_, name := range found.unwrap()) {
+        rank := backupSaveRank(name);
+        if (rank > bestRank || (rank > 0 && rank == bestRank && nameBefore(bestName, name))) {
+            bestRank = rank;
+            bestName = name;
+        }
+    }
+    return bestName == "" ? "" : namedSavePath(folder, bestName);
+}
+
+func (a *App) backupSavePath() string { return latestBackupSave(a.saveDirectory); }
+
+func (a *App) resumeBackup() bool {
+    path := a.backupSavePath();
+    if (path == "") { a.setNotice("No backup save found."); return false; }
+    if (!a.resumePath(path)) { a.setNotice(a.popupError); return false; }
+    removed := removeFile(path);
+    a.savePath = "";
+    a.pendingPath = "";
+    a.setNotice(removed ? "Backup save resumed." : "Backup save resumed (could not delete backup file).");
+    return true;
 }
 
 func (a *App) resumeDefault() {

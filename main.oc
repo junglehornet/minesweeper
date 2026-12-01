@@ -3,9 +3,11 @@ import "term/tui";
 import "io";
 import "time";
 import "os";
+import "os/signal";
 
 struct pulse {}
 struct clearNoticeMsg { revision int; }
+struct signalMsg { number int; }
 struct App {
     game Game;
     active, menu, flagMode bool;
@@ -32,6 +34,7 @@ struct App {
     popupAnimating, popupClosing, quitAfterPopup bool;
     popupProgress, popupRevision int;
     popupImage PopupPicture;
+    watchSignals, hangupReceived, hangupSaved bool;
 }
 func (a *App) setNotice(text string) {
     a.notice = displaySafe(text);
@@ -53,7 +56,38 @@ func (a *App) revealCell(index int) {
         a.setNotice("Warning: solver reached iteration limit.");
     }
 }
-func (a *App) Init() tui.Cmd { return tui.Tick(time.Second, pulse{}); }
+func watchSignalsCmd() tui.Cmd {
+    return func() tui.Msg { return signalMsg{signal.Wait(100 * time.Millisecond)}; };
+}
+func (a *App) Init() tui.Cmd {
+    if (a.watchSignals) return tui.Batch(tui.Tick(time.Second, pulse{}), watchSignalsCmd());
+    return tui.Tick(time.Second, pulse{});
+}
+func (a *App) saveOnHangup() bool {
+    if (a.hangupSaved || !a.active || a.game.lost || a.game.won) return false;
+    if (a.saveDirectory != "" && !createDirectories(a.saveDirectory)) return false;
+    path := hangupSavePath(a.saveDirectory);
+    if (path == "") return false;
+    result := saveGameTo(&a.game, path);
+    if (result == Result<bool>.error) return false;
+    a.savePath = path;
+    a.hangupSaved = true;
+    return true;
+}
+func (a *App) handleSignal(number int) (tui.Model, tui.Cmd) {
+    if (number == 0) {
+        if (a.watchSignals) return a, watchSignalsCmd();
+        return a, tui.NoCmd;
+    }
+    if (number == signal.Hangup) {
+        a.hangupReceived = true;
+        a.saveOnHangup();
+        return a, tui.Quit;
+    }
+    if (number == signal.Interrupt || number == signal.Terminate) return a, tui.Quit;
+    if (a.watchSignals) return a, watchSignalsCmd();
+    return a, tui.NoCmd;
+}
 func (a *App) store() bool {
     if (!a.active || a.game.lost || a.game.won) { a.setNotice("No unfinished game to save."); return false; }
     path := a.pendingPath == "" ? a.currentPath() : a.pendingPath;
@@ -110,6 +144,7 @@ func (a *App) dialogHeight() int {
     return 12;
 }
 func (a *App) dialogTop() int { return a.height > a.dialogHeight() ? (a.height-a.dialogHeight())/2 : 0; }
+func (a *App) menuCount() int { return a.backupSavePath() != "" ? 8 : 7; }
 func (a *App) select() bool {
     if (a.choice < 3) { a.offsetX = 0; a.offsetY = 0; a.savePath = ""; a.pendingPath = ""; a.game = newGame(a.choice); a.active = true; a.menu = false; a.setNotice("First reveal is safe. Good luck!"); }
     if (a.choice == 3) {
@@ -121,6 +156,7 @@ func (a *App) select() bool {
     if (a.choice == 4) { a.settings = true; a.settingsChoice = 0; }
     if (a.choice == 5) return true;
     if (a.choice == 6) a.openPicker();
+    if (a.choice == 7) a.resumeBackup();
     return false;
 }
 func (a *App) reset() {
@@ -141,7 +177,8 @@ func (a *App) click(button string, x int, y int) bool {
             }
             return false;
         }
-        if (x >= 2 && x < 55 && y >= 6 && y <= 18 && (y-6)%2 == 0) { a.choice = (y-6)/2; return a.select(); }
+        maxY := 6+(a.menuCount()-1)*2;
+        if (x >= 2 && x < 55 && y >= 6 && y <= maxY && (y-6)%2 == 0) { a.choice = (y-6)/2; return a.select(); }
         return false;
     }
     if (y == 3) {
@@ -190,7 +227,12 @@ func (a *App) handleMessage(message tui.Msg) (tui.Model, tui.Cmd) {
             if (!a.popupAnimating && !a.overwrite && a.popup == "" && !a.menu && a.active && a.game.seeded && !a.game.lost && !a.game.won) a.game.seconds++;
             return a, tui.Tick(time.Second, pulse{});
         case tui.WindowSizeMsg: a.width = e.Width; a.height = e.Height;
-        case tui.EOFMsg: return a, tui.Quit;
+        case tui.EOFMsg:
+            if (a.watchSignals && signal.Pending() == signal.Hangup) {
+                a.hangupReceived = true;
+                a.saveOnHangup();
+            }
+            return a, tui.Quit;
         case tui.MouseMsg:
             if (a.popup != "") {
                 if (a.popupMouse(e)) return a, tui.Quit;
@@ -224,8 +266,10 @@ func (a *App) handleMessage(message tui.Msg) (tui.Model, tui.Cmd) {
             if (a.menu) {
                 if (a.settings) { a.settingsKey(e); return a, tui.NoCmd; }
                 if (e.Text == "t") { a.openThemes(); return a, tui.NoCmd; }
-                if (e.Key == "up" || e.Text == "k") a.choice = (a.choice+6)%7;
-                if (e.Key == "down" || e.Text == "j" || e.Key == "tab") a.choice = (a.choice+1)%7;
+                count := a.menuCount();
+                if (a.choice >= count) a.choice = count-1;
+                if (e.Key == "up" || e.Text == "k") a.choice = (a.choice+count-1)%count;
+                if (e.Key == "down" || e.Text == "j" || e.Key == "tab") a.choice = (a.choice+1)%count;
                 if (e.Text == "q") return a, tui.Quit;
                 if (e.Text == "1" || e.Text == "2" || e.Text == "3") { a.choice = (e.Text[0] -> int)-49; a.select(); }
                 if (e.Key == "enter" || e.Key == "space") { if (a.select()) return a, tui.Quit; }
@@ -261,7 +305,9 @@ func (a *App) View() string {
         }
         text := title+"  Choose an expedition\n  Arrows + Enter, or click a difficulty\n\n";
         labels := []string{"Beginner       9 x 9    / 10 mines","Intermediate  16 x 16   / 40 mines","Expert        30 x 16   / 99 mines","Resume game   (current game or saved file)","Settings","Quit","Resume from other game..."};
-        for (i, label := range labels) text += (i == a.choice ? themeFocus()+" > " : themeBase()+"   ")+label+"  \x1b[0m\n\n";
+        if (a.backupSavePath() != "") labels.append("Resume backup save");
+        choice := a.choice < len(labels) ? a.choice : len(labels)-1;
+        for (i, label := range labels) text += (i == choice ? themeFocus()+" > " : themeBase()+"   ")+label+"  \x1b[0m\n\n";
         text += "  "+a.notice+"\n  1 / 2 / 3: quick start    q: quit";
         return a.themedView(text);
     }
@@ -283,6 +329,33 @@ func (a *App) View() string {
     text += themeMuted()+"\n  Move: arrows/WASD/hjkl  Reveal: Enter/Space  Flag: f\n  Click: reveal / right: flag / middle: chord\n  c: chord  r: reset  t: themes  v: save  S: save as  m/Esc: menu  q: save + quit";
     return a.themedView(text);
 }
+func runProgram(app *App, signalsBlocked bool) (result Result<tui.Model>, hangup bool) {
+    defer func() {
+        failure := recover();
+        if (signalsBlocked && !app.hangupReceived && signal.Pending() == signal.Hangup) {
+            app.hangupReceived = true;
+            app.saveOnHangup();
+        }
+        if (app.hangupReceived) {
+            hangup = true;
+            return;
+        }
+        if (failure != null) {
+            switch (text := failure.(type)) {
+                case string: panic text;
+            }
+            panic "unexpected panic";
+        }
+    }();
+    program := tui.NewProgram(app, tui.Options{AltScreen:true, Mouse:true});
+    result = program.Run();
+    if (signalsBlocked && !app.hangupReceived && signal.Pending() == signal.Hangup) {
+        app.hangupReceived = true;
+        app.saveOnHangup();
+    }
+    hangup = app.hangupReceived;
+    return;
+}
 func main() int {
     args := os.Args();
     for (i := 1; i < len(args); i++) {
@@ -298,10 +371,11 @@ func main() int {
         }
         io.Printfln("Unknown option: {}",args[i]).unwrap(); return 1;
     }
-    app := App{menu:true,width:80,height:24,saveDirectory:saveDirectory(),notice:"Welcome. Choose a difficulty or resume a saved game."};
+    signalsBlocked := !signal.Block().hasError();
+    app := App{menu:true,width:80,height:24,saveDirectory:saveDirectory(),watchSignals:signalsBlocked,notice:"Welcome. Choose a difficulty or resume a saved game."};
     app.loadPreferences();
-    program := tui.NewProgram(&app,tui.Options{AltScreen:true,Mouse:true});
-    result := program.Run();
+    result, hangup := runProgram(&app, signalsBlocked);
+    if (hangup) return 0;
     if (result.hasError()) { io.Println(result.error()).unwrap(); return 1; }
     return 0;
 }
